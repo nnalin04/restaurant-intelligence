@@ -56,6 +56,16 @@ logger = logging.getLogger(__name__)
 AI_PROVIDER_TYPE = os.getenv("AI_PROVIDER_TYPE", "openai")
 
 
+# Helper function to map MongoDB _id to id for Pydantic
+def map_mongo_to_model(doc: dict, model_class):
+    """Convert MongoDB document to Pydantic model"""
+    if not doc:
+        return None
+    doc_copy = {k: v for k, v in doc.items() if k != "_id"}
+    doc_copy["id"] = doc["_id"]
+    return model_class(**doc_copy)
+
+
 # ===========================
 # AUTH ENDPOINTS
 # ===========================
