@@ -269,7 +269,7 @@ async def get_expenses(
     cursor = db.expenses.find(query).sort("created_at", -1).limit(limit)
     expenses = await cursor.to_list(length=limit)
     
-    return [Expense(**exp) for exp in expenses]
+    return [map_mongo_to_model(exp, Expense) for exp in expenses]
 
 
 @api_router.get("/expenses/{expense_id}", response_model=Expense)
