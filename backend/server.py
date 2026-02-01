@@ -235,7 +235,7 @@ async def create_expense(
         "timestamp": datetime.utcnow()
     })
     
-    return Expense(**expense_doc)
+    return map_mongo_to_model(expense_doc, Expense)
 
 
 @api_router.get("/expenses", response_model=List[Expense])
