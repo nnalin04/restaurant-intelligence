@@ -291,7 +291,7 @@ async def get_expense(
     if current_user["role"] == UserRole.STAFF and expense_doc["user_id"] != current_user["sub"]:
         raise HTTPException(status_code=403, detail="Not authorized to view this expense")
     
-    return Expense(**expense_doc)
+    return map_mongo_to_model(expense_doc, Expense)
 
 
 @api_router.put("/expenses/{expense_id}", response_model=Expense)
