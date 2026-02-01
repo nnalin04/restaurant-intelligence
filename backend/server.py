@@ -335,7 +335,7 @@ async def update_expense(
         "timestamp": datetime.utcnow()
     })
     
-    return Expense(**updated_doc)
+    return map_mongo_to_model(updated_doc, Expense)
 
 
 @api_router.delete("/expenses/{expense_id}")
