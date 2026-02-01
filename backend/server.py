@@ -448,7 +448,7 @@ async def get_dashboard_summary(
     
     # Recent expenses (last 10)
     recent_expenses = sorted(
-        [Expense(**exp) for exp in expenses if exp["status"] == ExpenseStatus.APPROVED],
+        [map_mongo_to_model(exp, Expense) for exp in expenses if exp["status"] == ExpenseStatus.APPROVED],
         key=lambda x: x.created_at,
         reverse=True
     )[:10]
