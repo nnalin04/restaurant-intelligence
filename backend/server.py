@@ -1,16 +1,29 @@
-from fastapi import FastAPI, APIRouter
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, APIRouter, Depends, HTTPException, status
+from fastapi.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from dotenv import load_dotenv
+from pathlib import Path
 import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field
-from typing import List
+from datetime import datetime, timedelta
+from typing import List, Optional
 import uuid
-from datetime import datetime
 
+# Import local modules
+from models import (
+    UserCreate, UserLogin, User, Token, UserRole,
+    ExpenseCreate, ExpenseUpdate, Expense, ExpenseStatus, InputType,
+    AIReceiptProcessRequest, AIReceiptProcessResponse,
+    DashboardSummary, CashflowData,
+    CategoryCreate, Category
+)
+from auth import (
+    get_password_hash, verify_password, create_access_token,
+    get_current_user, require_role
+)
+from ai_provider import get_ai_provider
 
+# Load environment variables
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
@@ -19,42 +32,11 @@ mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
-app = FastAPI()
-
-# Create a router with the /api prefix
+# Create FastAPI app
+app = FastAPI(title="AI Restaurant Intelligence API")
 api_router = APIRouter(prefix="/api")
 
-
-# Define Models
-class StatusCheck(BaseModel):
-    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=datetime.utcnow)
-
-class StatusCheckCreate(BaseModel):
-    client_name: str
-
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
-async def root():
-    return {"message": "Hello World"}
-
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.dict()
-    status_obj = StatusCheck(**status_dict)
-    _ = await db.status_checks.insert_one(status_obj.dict())
-    return status_obj
-
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    status_checks = await db.status_checks.find().to_list(1000)
-    return [StatusCheck(**status_check) for status_check in status_checks]
-
-# Include the router in the main app
-app.include_router(api_router)
-
+# Configure CORS
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
@@ -70,6 +52,536 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+# Initialize AI Provider (can be changed via env variable)
+AI_PROVIDER_TYPE = os.getenv("AI_PROVIDER_TYPE", "openai")
+
+
+# ===========================
+# AUTH ENDPOINTS
+# ===========================
+
+@api_router.post("/auth/register", response_model=Token)
+async def register(user_data: UserCreate):
+    """Register a new user. First user of a business becomes owner."""
+    
+    # Check if user already exists
+    existing_user = await db.users.find_one({"email": user_data.email})
+    if existing_user:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Email already registered"
+        )
+    
+    # Create or get business
+    business_id = None
+    if user_data.role == UserRole.OWNER:
+        # Create new business
+        if not user_data.business_name:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Business name required for owner registration"
+            )
+        business_doc = {
+            "_id": str(uuid.uuid4()),
+            "name": user_data.business_name,
+            "created_at": datetime.utcnow()
+        }
+        await db.businesses.insert_one(business_doc)
+        business_id = business_doc["_id"]
+        
+        # Create default categories
+        default_categories = ["Food", "Utilities", "Supplies", "Transport", "Staff", "Inventory", "Other"]
+        for cat_name in default_categories:
+            await db.categories.insert_one({
+                "_id": str(uuid.uuid4()),
+                "business_id": business_id,
+                "name": cat_name,
+                "type": "expense",
+                "created_at": datetime.utcnow()
+            })
+    else:
+        # For manager/staff, they need an invite or business_id (simplified for MVP - auto-assign)
+        # In production, you'd implement invite system
+        first_business = await db.businesses.find_one()
+        if not first_business:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="No business found. Please register as owner first."
+            )
+        business_id = first_business["_id"]
+    
+    # Create user
+    user_doc = {
+        "_id": str(uuid.uuid4()),
+        "email": user_data.email,
+        "password_hash": get_password_hash(user_data.password),
+        "name": user_data.name,
+        "role": user_data.role,
+        "business_id": business_id,
+        "created_at": datetime.utcnow()
+    }
+    
+    await db.users.insert_one(user_doc)
+    
+    # Create access token
+    access_token = create_access_token(
+        data={
+            "sub": user_doc["_id"],
+            "email": user_doc["email"],
+            "role": user_doc["role"],
+            "business_id": business_id
+        }
+    )
+    
+    user_obj = User(
+        id=user_doc["_id"],
+        email=user_doc["email"],
+        name=user_doc["name"],
+        role=user_doc["role"],
+        business_id=business_id,
+        created_at=user_doc["created_at"]
+    )
+    
+    return Token(access_token=access_token, token_type="bearer", user=user_obj)
+
+
+@api_router.post("/auth/login", response_model=Token)
+async def login(credentials: UserLogin):
+    """Login user and return JWT token"""
+    
+    # Find user
+    user_doc = await db.users.find_one({"email": credentials.email})
+    if not user_doc or not verify_password(credentials.password, user_doc["password_hash"]):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect email or password"
+        )
+    
+    # Create access token
+    access_token = create_access_token(
+        data={
+            "sub": user_doc["_id"],
+            "email": user_doc["email"],
+            "role": user_doc["role"],
+            "business_id": user_doc["business_id"]
+        }
+    )
+    
+    user_obj = User(
+        id=user_doc["_id"],
+        email=user_doc["email"],
+        name=user_doc["name"],
+        role=user_doc["role"],
+        business_id=user_doc["business_id"],
+        created_at=user_doc["created_at"]
+    )
+    
+    return Token(access_token=access_token, token_type="bearer", user=user_obj)
+
+
+@api_router.get("/auth/me", response_model=User)
+async def get_me(current_user: dict = Depends(get_current_user)):
+    """Get current user info"""
+    
+    user_doc = await db.users.find_one({"_id": current_user["sub"]})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    return User(
+        id=user_doc["_id"],
+        email=user_doc["email"],
+        name=user_doc["name"],
+        role=user_doc["role"],
+        business_id=user_doc["business_id"],
+        created_at=user_doc["created_at"]
+    )
+
+
+# ===========================
+# EXPENSE ENDPOINTS
+# ===========================
+
+@api_router.post("/expenses", response_model=Expense)
+async def create_expense(
+    expense_data: ExpenseCreate,
+    current_user: dict = Depends(get_current_user)
+):
+    """Create a new expense (all roles can create)"""
+    
+    # Get user details
+    user_doc = await db.users.find_one({"_id": current_user["sub"]})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+    
+    # Create expense document
+    expense_doc = {
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "user_name": user_doc["name"],
+        "amount": expense_data.amount,
+        "category": expense_data.category,
+        "vendor": expense_data.vendor,
+        "date": expense_data.date,
+        "description": expense_data.description,
+        "image_base64": expense_data.image_base64,
+        "raw_input_type": expense_data.raw_input_type,
+        "ai_confidence": expense_data.ai_confidence,
+        "status": ExpenseStatus.PENDING if current_user["role"] != UserRole.OWNER else ExpenseStatus.APPROVED,
+        "created_at": datetime.utcnow(),
+        "updated_at": datetime.utcnow()
+    }
+    
+    await db.expenses.insert_one(expense_doc)
+    
+    # Log audit
+    await db.audit_logs.insert_one({
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "action": "create_expense",
+        "entity_type": "expense",
+        "entity_id": expense_doc["_id"],
+        "changes": expense_data.dict(),
+        "timestamp": datetime.utcnow()
+    })
+    
+    return Expense(**expense_doc)
+
+
+@api_router.get("/expenses", response_model=List[Expense])
+async def get_expenses(
+    status: Optional[ExpenseStatus] = None,
+    category: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    limit: int = 100,
+    current_user: dict = Depends(get_current_user)
+):
+    """Get expenses with optional filters"""
+    
+    # Build query
+    query = {"business_id": current_user["business_id"]}
+    
+    # Role-based filtering
+    if current_user["role"] == UserRole.STAFF:
+        query["user_id"] = current_user["sub"]  # Staff can only see their own
+    
+    if status:
+        query["status"] = status
+    if category:
+        query["category"] = category
+    if start_date:
+        query["date"] = {"$gte": start_date}
+    if end_date:
+        query.setdefault("date", {})["$lte"] = end_date
+    
+    # Fetch expenses
+    cursor = db.expenses.find(query).sort("created_at", -1).limit(limit)
+    expenses = await cursor.to_list(length=limit)
+    
+    return [Expense(**exp) for exp in expenses]
+
+
+@api_router.get("/expenses/{expense_id}", response_model=Expense)
+async def get_expense(
+    expense_id: str,
+    current_user: dict = Depends(get_current_user)
+):
+    """Get a single expense by ID"""
+    
+    expense_doc = await db.expenses.find_one({
+        "_id": expense_id,
+        "business_id": current_user["business_id"]
+    })
+    
+    if not expense_doc:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    
+    # Check permissions
+    if current_user["role"] == UserRole.STAFF and expense_doc["user_id"] != current_user["sub"]:
+        raise HTTPException(status_code=403, detail="Not authorized to view this expense")
+    
+    return Expense(**expense_doc)
+
+
+@api_router.put("/expenses/{expense_id}", response_model=Expense)
+async def update_expense(
+    expense_id: str,
+    expense_update: ExpenseUpdate,
+    current_user: dict = Depends(require_role([UserRole.OWNER, UserRole.MANAGER]))
+):
+    """Update an expense (Owner and Manager only)"""
+    
+    expense_doc = await db.expenses.find_one({
+        "_id": expense_id,
+        "business_id": current_user["business_id"]
+    })
+    
+    if not expense_doc:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    
+    # Prepare update data
+    update_data = {k: v for k, v in expense_update.dict(exclude_unset=True).items() if v is not None}
+    update_data["updated_at"] = datetime.utcnow()
+    
+    # Update in database
+    await db.expenses.update_one(
+        {"_id": expense_id},
+        {"$set": update_data}
+    )
+    
+    # Get updated document
+    updated_doc = await db.expenses.find_one({"_id": expense_id})
+    
+    # Log audit
+    await db.audit_logs.insert_one({
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "action": "update_expense",
+        "entity_type": "expense",
+        "entity_id": expense_id,
+        "changes": update_data,
+        "timestamp": datetime.utcnow()
+    })
+    
+    return Expense(**updated_doc)
+
+
+@api_router.delete("/expenses/{expense_id}")
+async def delete_expense(
+    expense_id: str,
+    current_user: dict = Depends(require_role([UserRole.OWNER]))
+):
+    """Delete an expense (Owner only)"""
+    
+    result = await db.expenses.delete_one({
+        "_id": expense_id,
+        "business_id": current_user["business_id"]
+    })
+    
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Expense not found")
+    
+    # Log audit
+    await db.audit_logs.insert_one({
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "action": "delete_expense",
+        "entity_type": "expense",
+        "entity_id": expense_id,
+        "changes": {},
+        "timestamp": datetime.utcnow()
+    })
+    
+    return {"message": "Expense deleted successfully"}
+
+
+# ===========================
+# AI PROCESSING ENDPOINTS
+# ===========================
+
+@api_router.post("/ai/process-receipt", response_model=AIReceiptProcessResponse)
+async def process_receipt(
+    request: AIReceiptProcessRequest,
+    current_user: dict = Depends(get_current_user)
+):
+    """Process a receipt image using AI to extract structured data"""
+    
+    try:
+        # Get AI provider
+        ai_provider = get_ai_provider(AI_PROVIDER_TYPE)
+        
+        # Process receipt
+        result = await ai_provider.process_receipt(request.image_base64)
+        
+        return AIReceiptProcessResponse(**result)
+        
+    except Exception as e:
+        logger.error(f"Error processing receipt: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to process receipt: {str(e)}"
+        )
+
+
+@api_router.post("/ai/categorize")
+async def categorize_expense(
+    description: str,
+    vendor: Optional[str] = None,
+    current_user: dict = Depends(get_current_user)
+):
+    """Categorize an expense using AI"""
+    
+    try:
+        ai_provider = get_ai_provider(AI_PROVIDER_TYPE)
+        result = await ai_provider.categorize_expense(description, vendor)
+        return result
+        
+    except Exception as e:
+        logger.error(f"Error categorizing expense: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Failed to categorize: {str(e)}"
+        )
+
+
+# ===========================
+# DASHBOARD ENDPOINTS
+# ===========================
+
+@api_router.get("/dashboard/summary", response_model=DashboardSummary)
+async def get_dashboard_summary(
+    current_user: dict = Depends(require_role([UserRole.OWNER, UserRole.MANAGER]))
+):
+    """Get dashboard summary with key metrics"""
+    
+    business_id = current_user["business_id"]
+    
+    # Get all expenses for the business
+    expenses = await db.expenses.find({"business_id": business_id}).to_list(1000)
+    
+    # Calculate metrics
+    total_expenses = sum(exp["amount"] for exp in expenses if exp["status"] == ExpenseStatus.APPROVED)
+    expense_count = len([exp for exp in expenses if exp["status"] == ExpenseStatus.APPROVED])
+    pending_count = len([exp for exp in expenses if exp["status"] == ExpenseStatus.PENDING])
+    
+    # Categories breakdown
+    categories_breakdown = {}
+    for exp in expenses:
+        if exp["status"] == ExpenseStatus.APPROVED:
+            cat = exp["category"]
+            categories_breakdown[cat] = categories_breakdown.get(cat, 0) + exp["amount"]
+    
+    categories_list = [{"name": k, "value": v} for k, v in categories_breakdown.items()]
+    
+    # Recent expenses (last 10)
+    recent_expenses = sorted(
+        [Expense(**exp) for exp in expenses if exp["status"] == ExpenseStatus.APPROVED],
+        key=lambda x: x.created_at,
+        reverse=True
+    )[:10]
+    
+    return DashboardSummary(
+        total_expenses=total_expenses,
+        expense_count=expense_count,
+        pending_count=pending_count,
+        categories_breakdown=categories_list,
+        recent_expenses=recent_expenses
+    )
+
+
+@api_router.get("/dashboard/cashflow", response_model=List[CashflowData])
+async def get_cashflow(
+    days: int = 30,
+    current_user: dict = Depends(require_role([UserRole.OWNER, UserRole.MANAGER]))
+):
+    """Get cashflow data for the last N days"""
+    
+    business_id = current_user["business_id"]
+    
+    # Calculate date range
+    end_date = datetime.utcnow()
+    start_date = end_date - timedelta(days=days)
+    
+    # Get expenses in date range
+    expenses = await db.expenses.find({
+        "business_id": business_id,
+        "status": ExpenseStatus.APPROVED
+    }).to_list(10000)
+    
+    # Group by date
+    daily_data = {}
+    for exp in expenses:
+        date_str = exp["date"]
+        if date_str not in daily_data:
+            daily_data[date_str] = {"inflow": 0, "outflow": 0}
+        daily_data[date_str]["outflow"] += exp["amount"]
+    
+    # Convert to list
+    cashflow_list = [
+        CashflowData(
+            date=date,
+            inflow=data["inflow"],
+            outflow=data["outflow"],
+            net=data["inflow"] - data["outflow"]
+        )
+        for date, data in sorted(daily_data.items())
+    ]
+    
+    return cashflow_list
+
+
+# ===========================
+# CATEGORY ENDPOINTS
+# ===========================
+
+@api_router.get("/categories", response_model=List[Category])
+async def get_categories(
+    current_user: dict = Depends(get_current_user)
+):
+    """Get all categories for the business"""
+    
+    categories = await db.categories.find({
+        "business_id": current_user["business_id"]
+    }).to_list(100)
+    
+    return [Category(**cat) for cat in categories]
+
+
+@api_router.post("/categories", response_model=Category)
+async def create_category(
+    category_data: CategoryCreate,
+    current_user: dict = Depends(require_role([UserRole.OWNER]))
+):
+    """Create a new category (Owner only)"""
+    
+    # Check if category already exists
+    existing = await db.categories.find_one({
+        "business_id": current_user["business_id"],
+        "name": category_data.name
+    })
+    
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail="Category already exists"
+        )
+    
+    # Create category
+    category_doc = {
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "name": category_data.name,
+        "type": category_data.type,
+        "created_at": datetime.utcnow()
+    }
+    
+    await db.categories.insert_one(category_doc)
+    
+    return Category(**category_doc)
+
+
+# ===========================
+# ROOT ENDPOINT
+# ===========================
+
+@api_router.get("/")
+async def root():
+    return {
+        "message": "AI Restaurant Intelligence API",
+        "version": "1.0.0",
+        "ai_provider": AI_PROVIDER_TYPE
+    }
+
+
+# Include router in app
+app.include_router(api_router)
+
+
+# Shutdown event
 @app.on_event("shutdown")
 async def shutdown_db_client():
     client.close()
