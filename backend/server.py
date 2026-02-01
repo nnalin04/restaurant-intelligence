@@ -418,6 +418,102 @@ async def categorize_expense(
         )
 
 
+@api_router.post("/ai/chat")
+async def ai_chat(
+    request: dict,
+    current_user: dict = Depends(get_current_user)
+):
+    """RAG-powered AI chat for intelligent insights"""
+    
+    try:
+        message = request.get("message", "")
+        context = request.get("context", {})
+        business_id = current_user["business_id"]
+        
+        # Get RAG system
+        rag = get_rag_system()
+        
+        # Retrieve relevant historical context
+        historical_context = rag.retrieve_relevant_context(business_id, message, limit=3)
+        
+        # Build enhanced context
+        context_text = f"""
+You are an AI Restaurant Intelligence Assistant analyzing data for this restaurant.
+
+Current Data:
+- Total Expenses: ₹{context.get('total_expenses', 0):.2f}
+- Expense Count: {context.get('expense_count', 0)}
+- Pending Count: {context.get('pending_count', 0)}
+- Categories: {', '.join([c['name'] for c in context.get('categories', [])])}
+
+Recent Expenses:
+{chr(10).join([f"- {e.get('category', 'N/A')}: ₹{e.get('amount', 0):.2f} ({e.get('vendor', 'N/A')})" for e in context.get('recent_expenses', [])[:5]])}
+
+Historical Insights:
+{chr(10).join([f"- [{doc['source']}] {doc['content'][:200]}..." for doc in historical_context])}
+
+User Question: {message}
+
+Provide a concise, actionable response with specific recommendations based on the data.
+"""
+        
+        # Use AI provider to get response
+        from emergentintegrations.llm.chat import LlmChat, UserMessage
+        
+        chat = LlmChat(
+            api_key=os.getenv("EMERGENT_LLM_KEY"),
+            session_id=f"rag_chat_{business_id}",
+            system_message="You are an expert restaurant management consultant. Provide specific, data-driven insights and recommendations. Be concise but thorough."
+        ).with_model("openai", "gpt-5.2")
+        
+        response = await chat.send_message(UserMessage(text=context_text))
+        
+        # Store this interaction in RAG
+        rag.store_recommendation(business_id, response, {
+            "query": message,
+            "expense_count": context.get('expense_count', 0)
+        })
+        
+        return {"response": response}
+        
+    except Exception as e:
+        logger.error(f"Error in AI chat: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Chat failed: {str(e)}"
+        )
+
+
+@api_router.post("/ai/analyze-patterns")
+async def analyze_patterns(
+    current_user: dict = Depends(get_current_user)
+):
+    """Analyze expense patterns and store insights"""
+    
+    try:
+        business_id = current_user["business_id"]
+        
+        # Get all expenses
+        expenses = await db.expenses.find({
+            "business_id": business_id
+        }).to_list(1000)
+        
+        # Get RAG system
+        rag = get_rag_system()
+        
+        # Analyze and store patterns
+        rag.analyze_and_store_patterns(business_id, expenses)
+        
+        return {"message": "Pattern analysis complete", "expenses_analyzed": len(expenses)}
+        
+    except Exception as e:
+        logger.error(f"Error analyzing patterns: {e}")
+        raise HTTPException(
+            status_code=500,
+            detail=f"Pattern analysis failed: {str(e)}"
+        )
+
+
 # ===========================
 # DASHBOARD ENDPOINTS
 # ===========================
