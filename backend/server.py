@@ -170,14 +170,7 @@ async def login(credentials: UserLogin):
         }
     )
     
-    user_obj = User(
-        id=user_doc["_id"],
-        email=user_doc["email"],
-        name=user_doc["name"],
-        role=user_doc["role"],
-        business_id=user_doc["business_id"],
-        created_at=user_doc["created_at"]
-    )
+    user_obj = map_mongo_to_model(user_doc, User)
     
     return Token(access_token=access_token, token_type="bearer", user=user_obj)
 
