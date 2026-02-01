@@ -22,6 +22,7 @@ from auth import (
     get_current_user, require_role
 )
 from ai_provider import get_ai_provider
+from rag_system import get_rag_system
 
 # Load environment variables
 ROOT_DIR = Path(__file__).parent
