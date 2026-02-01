@@ -518,7 +518,7 @@ async def get_categories(
     }).to_list(100)
     
     # Map _id to id for Pydantic models
-    return [Category(id=cat["_id"], **{k: v for k, v in cat.items() if k != "_id"}) for cat in categories]
+    return [map_mongo_to_model(cat, Category) for cat in categories]
 
 
 @api_router.post("/categories", response_model=Category)
