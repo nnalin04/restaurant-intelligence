@@ -551,7 +551,7 @@ async def create_category(
     
     await db.categories.insert_one(category_doc)
     
-    return Category(**category_doc)
+    return map_mongo_to_model(category_doc, Category)
 
 
 # ===========================
