@@ -183,14 +183,7 @@ async def get_me(current_user: dict = Depends(get_current_user)):
     if not user_doc:
         raise HTTPException(status_code=404, detail="User not found")
     
-    return User(
-        id=user_doc["_id"],
-        email=user_doc["email"],
-        name=user_doc["name"],
-        role=user_doc["role"],
-        business_id=user_doc["business_id"],
-        created_at=user_doc["created_at"]
-    )
+    return map_mongo_to_model(user_doc, User)
 
 
 # ===========================
