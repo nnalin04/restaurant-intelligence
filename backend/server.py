@@ -528,7 +528,8 @@ async def get_categories(
         "business_id": current_user["business_id"]
     }).to_list(100)
     
-    return [Category(**cat) for cat in categories]
+    # Map _id to id for Pydantic models
+    return [Category(id=cat["_id"], **{k: v for k, v in cat.items() if k != "_id"}) for cat in categories]
 
 
 @api_router.post("/categories", response_model=Category)
