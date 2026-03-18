@@ -11,6 +11,7 @@ import {
   Alert,
   ActivityIndicator,
   Image,
+  Switch,
 } from 'react-native';
 import axios from 'axios';
 import Constants from 'expo-constants';
@@ -30,9 +31,18 @@ export default function AddExpense() {
   const [categories, setCategories] = useState<string[]>([]);
   const [loading, setLoading] = useState(false);
   const [processingImage, setProcessingImage] = useState(false);
+  const [aiProviders, setAiProviders] = useState<string[]>([]);
+  const [defaultProvider, setDefaultProvider] = useState<string>('auto');
+  const [selectedProvider, setSelectedProvider] = useState<string>('auto');
+  const [autoCreate, setAutoCreate] = useState(true);
+  const [autoSaved, setAutoSaved] = useState(false);
+  const [autoSavedId, setAutoSavedId] = useState<string | null>(null);
+  const [lineItems, setLineItems] = useState<any[]>([]);
+  const [aiConfidence, setAiConfidence] = useState<number | null>(null);
 
   useEffect(() => {
     fetchCategories();
+    fetchProviders();
     requestPermissions();
   }, []);
 
@@ -56,6 +66,19 @@ export default function AddExpense() {
     }
   }
 
+  async function fetchProviders() {
+    try {
+      const response = await axios.get(`${API_URL}/api/ai/providers`);
+      const providers = response.data?.providers || [];
+      const defaultValue = response.data?.default || 'auto';
+      setAiProviders(providers);
+      setDefaultProvider(defaultValue);
+      setSelectedProvider('auto');
+    } catch (error) {
+      console.error('Error fetching AI providers:', error);
+    }
+  }
+
   async function pickImage(fromCamera: boolean) {
     try {
       const result = fromCamera
@@ -75,6 +98,8 @@ export default function AddExpense() {
       if (!result.canceled && result.assets[0].base64) {
         const base64 = result.assets[0].base64;
         setImage(base64);
+        setAutoSaved(false);
+        setAutoSavedId(null);
         await processReceiptWithAI(base64);
       }
     } catch (error) {
@@ -86,9 +111,15 @@ export default function AddExpense() {
   async function processReceiptWithAI(imageBase64: string) {
     setProcessingImage(true);
     try {
-      const response = await axios.post(`${API_URL}/api/ai/process-receipt`, {
+      const payload: any = {
         image_base64: imageBase64,
-      });
+        auto_create: autoCreate,
+      };
+      if (selectedProvider && selectedProvider !== 'auto') {
+        payload.provider = selectedProvider;
+      }
+
+      const response = await axios.post(`${API_URL}/api/ai/process-receipt`, payload);
 
       const data = response.data;
       if (data.amount) setAmount(data.amount.toString());
@@ -96,8 +127,21 @@ export default function AddExpense() {
       if (data.date) setDate(data.date);
       if (data.category) setCategory(data.category);
       if (data.description) setDescription(data.description);
+      setLineItems(Array.isArray(data.line_items) ? data.line_items : []);
+      setAiConfidence(typeof data.confidence === 'number' ? data.confidence : null);
 
-      Alert.alert('Success', `AI processed receipt with ${(data.confidence * 100).toFixed(0)}% confidence`);
+      if (autoCreate && data.created) {
+        setAutoSaved(true);
+        setAutoSavedId(data.created_expense_id || null);
+        Alert.alert('Saved', 'Expense was auto-saved from the image.');
+        return;
+      }
+
+      if (autoCreate && data.created === false) {
+        Alert.alert('AI Processing', 'Auto-save skipped because required fields are missing. Please review and save manually.');
+      } else {
+        Alert.alert('Success', `AI processed receipt with ${(data.confidence * 100).toFixed(0)}% confidence`);
+      }
     } catch (error) {
       console.error('Error processing receipt:', error);
       Alert.alert('AI Processing', 'Could not process receipt automatically. Please enter details manually.');
@@ -107,6 +151,11 @@ export default function AddExpense() {
   }
 
   async function handleSubmit() {
+    if (autoSaved) {
+      Alert.alert('Already saved', 'This expense was already auto-saved from the image.');
+      return;
+    }
+
     if (!amount || !category || !date) {
       Alert.alert('Error', 'Please fill in required fields (amount, category, date)');
       return;
@@ -122,6 +171,8 @@ export default function AddExpense() {
         description: description || null,
         image_base64: image || null,
         raw_input_type: image ? 'image' : 'text',
+        ai_confidence: aiConfidence ?? null,
+        line_items: lineItems.length > 0 ? lineItems : null,
       });
 
       Alert.alert('Success', 'Expense added successfully');
@@ -131,6 +182,10 @@ export default function AddExpense() {
       setDescription('');
       setImage(null);
       setDate(new Date().toISOString().split('T')[0]);
+      setLineItems([]);
+      setAiConfidence(null);
+      setAutoSaved(false);
+      setAutoSavedId(null);
     } catch (error: any) {
       Alert.alert('Error', error.response?.data?.detail || 'Failed to add expense');
     } finally {
@@ -150,6 +205,31 @@ export default function AddExpense() {
           {/* Image Upload Section */}
           <View style={styles.imageSection}>
             <Text style={styles.label}>Scan Receipt (AI Powered)</Text>
+            <View style={styles.aiOptions}>
+              <Text style={styles.label}>AI Provider</Text>
+              <View style={styles.pickerContainer}>
+                <Picker
+                  selectedValue={selectedProvider}
+                  onValueChange={(value) => setSelectedProvider(value)}
+                >
+                  <Picker.Item label={`Auto (${defaultProvider})`} value="auto" />
+                  {aiProviders.map((provider) => (
+                    <Picker.Item key={provider} label={provider} value={provider} />
+                  ))}
+                </Picker>
+              </View>
+
+              <View style={styles.toggleRow}>
+                <Text style={styles.toggleLabel}>Auto-save to database</Text>
+                <Switch value={autoCreate} onValueChange={setAutoCreate} />
+              </View>
+
+              {autoSaved && (
+                <Text style={styles.savedNote}>
+                  Saved as expense {autoSavedId ? `(${autoSavedId.slice(0, 8)}...)` : ''}. You can edit it in History.
+                </Text>
+              )}
+            </View>
             <View style={styles.imageButtons}>
               <TouchableOpacity
                 style={styles.imageButton}
@@ -240,14 +320,35 @@ export default function AddExpense() {
           <TouchableOpacity
             style={[styles.submitButton, loading && styles.buttonDisabled]}
             onPress={handleSubmit}
-            disabled={loading}
+            disabled={loading || autoSaved}
           >
             {loading ? (
               <ActivityIndicator color="#fff" />
             ) : (
-              <Text style={styles.submitButtonText}>Add Expense</Text>
+              <Text style={styles.submitButtonText}>
+                {autoSaved ? 'Saved' : 'Add Expense'}
+              </Text>
             )}
           </TouchableOpacity>
+
+          {autoSaved && (
+            <TouchableOpacity
+              style={styles.secondaryButton}
+              onPress={() => {
+                setAmount('');
+                setVendor('');
+                setDescription('');
+                setImage(null);
+                setDate(new Date().toISOString().split('T')[0]);
+                setLineItems([]);
+                setAiConfidence(null);
+                setAutoSaved(false);
+                setAutoSavedId(null);
+              }}
+            >
+              <Text style={styles.secondaryButtonText}>Add Another Expense</Text>
+            </TouchableOpacity>
+          )}
         </View>
       </ScrollView>
     </KeyboardAvoidingView>
@@ -273,6 +374,28 @@ const styles = StyleSheet.create({
   },
   imageSection: {
     marginBottom: 24,
+  },
+  aiOptions: {
+    backgroundColor: '#f1f5f9',
+    borderRadius: 12,
+    padding: 12,
+    marginBottom: 12,
+  },
+  toggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 8,
+  },
+  toggleLabel: {
+    fontSize: 14,
+    color: '#0f172a',
+    fontWeight: '500',
+  },
+  savedNote: {
+    marginTop: 8,
+    fontSize: 12,
+    color: '#0f766e',
   },
   label: {
     fontSize: 16,
@@ -359,6 +482,20 @@ const styles = StyleSheet.create({
   submitButtonText: {
     color: '#fff',
     fontSize: 16,
+    fontWeight: '600',
+  },
+  secondaryButton: {
+    marginTop: 12,
+    borderWidth: 1,
+    borderColor: '#cbd5f5',
+    borderRadius: 12,
+    padding: 14,
+    alignItems: 'center',
+    backgroundColor: '#fff',
+  },
+  secondaryButtonText: {
+    color: '#1e3a8a',
+    fontSize: 15,
     fontWeight: '600',
   },
 });

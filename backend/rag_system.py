@@ -13,12 +13,11 @@ class RestaurantRAGSystem:
     """RAG system for restaurant intelligence with memory-efficient storage"""
     
     def __init__(self, persist_directory: str = "/app/backend/rag_data"):
-        # Initialize ChromaDB with persistence
-        self.client = chromadb.Client(Settings(
-            chroma_db_impl="duckdb+parquet",
-            persist_directory=persist_directory,
-            anonymized_telemetry=False
-        ))
+        # Initialize ChromaDB with persistence (new client API)
+        self.client = chromadb.PersistentClient(
+            path=persist_directory,
+            settings=Settings(anonymized_telemetry=False)
+        )
         
         # Use lightweight sentence transformer for embeddings
         self.embedding_model = SentenceTransformer('all-MiniLM-L6-v2')  # 80MB only

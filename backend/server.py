@@ -7,12 +7,15 @@ import os
 import logging
 from datetime import datetime, timedelta
 from typing import List, Optional
+import re
 import uuid
 
 # Import local modules
 from models import (
     UserCreate, UserLogin, User, Token, UserRole,
     ExpenseCreate, ExpenseUpdate, Expense, ExpenseStatus, InputType,
+    IncomeCreate, IncomeUpdate, Income,
+    InventoryItemCreate, InventoryItemUpdate, InventoryItem,
     AIReceiptProcessRequest, AIReceiptProcessResponse,
     DashboardSummary, CashflowData,
     CategoryCreate, Category
@@ -56,6 +59,37 @@ logger = logging.getLogger(__name__)
 # Initialize AI Provider (can be changed via env variable)
 AI_PROVIDER_TYPE = os.getenv("AI_PROVIDER_TYPE", "openai")
 
+def get_available_providers() -> List[str]:
+    providers = []
+    if os.getenv("OPENAI_API_KEY") or os.getenv("EMERGENT_LLM_KEY"):
+        providers.append("openai")
+    if os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"):
+        providers.append("gemini")
+    providers.append("mock")
+    return providers
+
+def normalize_provider(provider_name: Optional[str]) -> Optional[str]:
+    if not provider_name:
+        return None
+    name = provider_name.strip().lower()
+    if name in ("gemini", "google"):
+        return "gemini"
+    if name == "openai":
+        return "openai"
+    if name == "mock":
+        return "mock"
+    return name
+
+def get_provider_instance(provider_override: Optional[str] = None):
+    provider_name = normalize_provider(provider_override) or AI_PROVIDER_TYPE
+    available = get_available_providers()
+    if provider_name not in available:
+        raise HTTPException(
+            status_code=400,
+            detail=f"AI provider '{provider_name}' is not available. Available: {', '.join(available)}"
+        )
+    return get_ai_provider(provider_name)
+
 
 # Helper function to map MongoDB _id to id for Pydantic
 def map_mongo_to_model(doc: dict, model_class):
@@ -65,6 +99,66 @@ def map_mongo_to_model(doc: dict, model_class):
     doc_copy = {k: v for k, v in doc.items() if k != "_id"}
     doc_copy["id"] = doc["_id"]
     return model_class(**doc_copy)
+
+
+def _coerce_float(value: Optional[object]) -> Optional[float]:
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        cleaned = cleaned.replace(",", "")
+        cleaned = re.sub(r"[^0-9.\-]", "", cleaned)
+        if not cleaned or cleaned in ("-", "."):
+            return None
+        try:
+            return float(cleaned)
+        except ValueError:
+            return None
+    return None
+
+
+def _normalize_line_items(items: Optional[list]) -> Optional[list]:
+    if not items:
+        return None
+    normalized: List[dict] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        normalized_item = {
+            "item": item.get("item") or item.get("name"),
+            "quantity": _coerce_float(item.get("quantity")),
+            "unit": item.get("unit"),
+            "unit_price": _coerce_float(item.get("unit_price") or item.get("price")),
+            "total_price": _coerce_float(item.get("total_price") or item.get("total")),
+        }
+        if any(value is not None and value != "" for value in normalized_item.values()):
+            normalized.append(normalized_item)
+    return normalized or None
+
+
+def _sum_line_items(line_items: Optional[list]) -> Optional[float]:
+    if not line_items:
+        return None
+    total = 0.0
+    has_value = False
+    for item in line_items:
+        if not isinstance(item, dict):
+            continue
+        total_price = _coerce_float(item.get("total_price"))
+        if total_price is not None:
+            total += total_price
+            has_value = True
+            continue
+        unit_price = _coerce_float(item.get("unit_price"))
+        quantity = _coerce_float(item.get("quantity"))
+        if unit_price is not None and quantity is not None:
+            total += unit_price * quantity
+            has_value = True
+    return total if has_value else None
 
 
 # ===========================
@@ -85,6 +179,7 @@ async def register(user_data: UserCreate):
     
     # Create or get business
     business_id = None
+    business_name = None
     if user_data.role == UserRole.OWNER:
         # Create new business
         if not user_data.business_name:
@@ -99,6 +194,7 @@ async def register(user_data: UserCreate):
         }
         await db.businesses.insert_one(business_doc)
         business_id = business_doc["_id"]
+        business_name = business_doc["name"]
         
         # Create default categories
         default_categories = ["Food", "Utilities", "Supplies", "Transport", "Staff", "Inventory", "Other"]
@@ -120,6 +216,7 @@ async def register(user_data: UserCreate):
                 detail="No business found. Please register as owner first."
             )
         business_id = first_business["_id"]
+        business_name = first_business.get("name")
     
     # Create user
     user_doc = {
@@ -129,6 +226,7 @@ async def register(user_data: UserCreate):
         "name": user_data.name,
         "role": user_data.role,
         "business_id": business_id,
+        "business_name": business_name,
         "created_at": datetime.utcnow()
     }
     
@@ -217,6 +315,7 @@ async def create_expense(
         "image_base64": expense_data.image_base64,
         "raw_input_type": expense_data.raw_input_type,
         "ai_confidence": expense_data.ai_confidence,
+        "line_items": expense_data.line_items,
         "status": ExpenseStatus.PENDING if current_user["role"] != UserRole.OWNER else ExpenseStatus.APPROVED,
         "created_at": datetime.utcnow(),
         "updated_at": datetime.utcnow()
@@ -370,6 +469,266 @@ async def delete_expense(
 
 
 # ===========================
+# INCOME ENDPOINTS
+# ===========================
+
+@api_router.post("/income", response_model=Income)
+async def create_income(
+    income_data: IncomeCreate,
+    current_user: dict = Depends(require_role([UserRole.OWNER, UserRole.MANAGER]))
+):
+    """Create a new income record (Owner and Manager only)"""
+
+    user_doc = await db.users.find_one({"_id": current_user["sub"]})
+    if not user_doc:
+        raise HTTPException(status_code=404, detail="User not found")
+
+    income_doc = {
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "user_name": user_doc["name"],
+        "amount": income_data.amount,
+        "source": income_data.source,
+        "payment_mode": income_data.payment_mode,
+        "date": income_data.date,
+        "description": income_data.description,
+        "created_at": datetime.utcnow(),
+        "updated_at": datetime.utcnow()
+    }
+
+    await db.incomes.insert_one(income_doc)
+
+    await db.audit_logs.insert_one({
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "action": "create_income",
+        "entity_type": "income",
+        "entity_id": income_doc["_id"],
+        "changes": income_data.dict(),
+        "timestamp": datetime.utcnow()
+    })
+
+    return map_mongo_to_model(income_doc, Income)
+
+
+@api_router.get("/income", response_model=List[Income])
+async def get_income(
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    limit: int = 100,
+    current_user: dict = Depends(require_role([UserRole.OWNER, UserRole.MANAGER]))
+):
+    """Get income records with optional filters"""
+
+    query = {"business_id": current_user["business_id"]}
+
+    if start_date:
+        query["date"] = {"$gte": start_date}
+    if end_date:
+        query.setdefault("date", {})["$lte"] = end_date
+
+    cursor = db.incomes.find(query).sort("created_at", -1).limit(limit)
+    incomes = await cursor.to_list(length=limit)
+
+    return [map_mongo_to_model(inc, Income) for inc in incomes]
+
+
+@api_router.put("/income/{income_id}", response_model=Income)
+async def update_income(
+    income_id: str,
+    income_update: IncomeUpdate,
+    current_user: dict = Depends(require_role([UserRole.OWNER, UserRole.MANAGER]))
+):
+    """Update an income record (Owner and Manager only)"""
+
+    income_doc = await db.incomes.find_one({
+        "_id": income_id,
+        "business_id": current_user["business_id"]
+    })
+
+    if not income_doc:
+        raise HTTPException(status_code=404, detail="Income record not found")
+
+    update_data = {k: v for k, v in income_update.dict(exclude_unset=True).items() if v is not None}
+    update_data["updated_at"] = datetime.utcnow()
+
+    await db.incomes.update_one(
+        {"_id": income_id},
+        {"$set": update_data}
+    )
+
+    updated_doc = await db.incomes.find_one({"_id": income_id})
+
+    await db.audit_logs.insert_one({
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "action": "update_income",
+        "entity_type": "income",
+        "entity_id": income_id,
+        "changes": update_data,
+        "timestamp": datetime.utcnow()
+    })
+
+    return map_mongo_to_model(updated_doc, Income)
+
+
+@api_router.delete("/income/{income_id}")
+async def delete_income(
+    income_id: str,
+    current_user: dict = Depends(require_role([UserRole.OWNER]))
+):
+    """Delete an income record (Owner only)"""
+
+    result = await db.incomes.delete_one({
+        "_id": income_id,
+        "business_id": current_user["business_id"]
+    })
+
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Income record not found")
+
+    await db.audit_logs.insert_one({
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "action": "delete_income",
+        "entity_type": "income",
+        "entity_id": income_id,
+        "changes": {},
+        "timestamp": datetime.utcnow()
+    })
+
+    return {"message": "Income record deleted successfully"}
+
+
+# ===========================
+# INVENTORY ENDPOINTS
+# ===========================
+
+@api_router.post("/inventory", response_model=InventoryItem)
+async def create_inventory_item(
+    item_data: InventoryItemCreate,
+    current_user: dict = Depends(require_role([UserRole.OWNER, UserRole.MANAGER]))
+):
+    """Create a new inventory item (Owner and Manager only)"""
+
+    item_doc = {
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "item_name": item_data.item_name,
+        "unit": item_data.unit,
+        "quantity": item_data.quantity,
+        "min_threshold": item_data.min_threshold,
+        "vendor": item_data.vendor,
+        "notes": item_data.notes,
+        "created_at": datetime.utcnow(),
+        "updated_at": datetime.utcnow()
+    }
+
+    await db.inventory_items.insert_one(item_doc)
+
+    await db.audit_logs.insert_one({
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "action": "create_inventory_item",
+        "entity_type": "inventory_item",
+        "entity_id": item_doc["_id"],
+        "changes": item_data.dict(),
+        "timestamp": datetime.utcnow()
+    })
+
+    return map_mongo_to_model(item_doc, InventoryItem)
+
+
+@api_router.get("/inventory", response_model=List[InventoryItem])
+async def get_inventory(
+    limit: int = 200,
+    current_user: dict = Depends(require_role([UserRole.OWNER, UserRole.MANAGER]))
+):
+    """Get inventory items for the business"""
+
+    cursor = db.inventory_items.find({
+        "business_id": current_user["business_id"]
+    }).sort("updated_at", -1).limit(limit)
+    items = await cursor.to_list(length=limit)
+
+    return [map_mongo_to_model(item, InventoryItem) for item in items]
+
+
+@api_router.put("/inventory/{item_id}", response_model=InventoryItem)
+async def update_inventory_item(
+    item_id: str,
+    item_update: InventoryItemUpdate,
+    current_user: dict = Depends(require_role([UserRole.OWNER, UserRole.MANAGER]))
+):
+    """Update an inventory item (Owner and Manager only)"""
+
+    item_doc = await db.inventory_items.find_one({
+        "_id": item_id,
+        "business_id": current_user["business_id"]
+    })
+
+    if not item_doc:
+        raise HTTPException(status_code=404, detail="Inventory item not found")
+
+    update_data = {k: v for k, v in item_update.dict(exclude_unset=True).items() if v is not None}
+    update_data["updated_at"] = datetime.utcnow()
+
+    await db.inventory_items.update_one(
+        {"_id": item_id},
+        {"$set": update_data}
+    )
+
+    updated_doc = await db.inventory_items.find_one({"_id": item_id})
+
+    await db.audit_logs.insert_one({
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "action": "update_inventory_item",
+        "entity_type": "inventory_item",
+        "entity_id": item_id,
+        "changes": update_data,
+        "timestamp": datetime.utcnow()
+    })
+
+    return map_mongo_to_model(updated_doc, InventoryItem)
+
+
+@api_router.delete("/inventory/{item_id}")
+async def delete_inventory_item(
+    item_id: str,
+    current_user: dict = Depends(require_role([UserRole.OWNER]))
+):
+    """Delete an inventory item (Owner only)"""
+
+    result = await db.inventory_items.delete_one({
+        "_id": item_id,
+        "business_id": current_user["business_id"]
+    })
+
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Inventory item not found")
+
+    await db.audit_logs.insert_one({
+        "_id": str(uuid.uuid4()),
+        "business_id": current_user["business_id"],
+        "user_id": current_user["sub"],
+        "action": "delete_inventory_item",
+        "entity_type": "inventory_item",
+        "entity_id": item_id,
+        "changes": {},
+        "timestamp": datetime.utcnow()
+    })
+
+    return {"message": "Inventory item deleted successfully"}
+
+
+# ===========================
 # AI PROCESSING ENDPOINTS
 # ===========================
 
@@ -381,12 +740,91 @@ async def process_receipt(
     """Process a receipt image using AI to extract structured data"""
     
     try:
-        # Get AI provider
-        ai_provider = get_ai_provider(AI_PROVIDER_TYPE)
+        # Get AI provider (allow per-request override)
+        ai_provider = get_provider_instance(request.provider)
         
         # Process receipt
         result = await ai_provider.process_receipt(request.image_base64)
-        
+
+        line_items = _normalize_line_items(result.get("line_items"))
+        subtotal = _coerce_float(result.get("subtotal"))
+        tax = _coerce_float(result.get("tax"))
+        total = _coerce_float(result.get("total"))
+        amount = _coerce_float(result.get("amount"))
+
+        if total is None and subtotal is not None and tax is not None:
+            total = subtotal + tax
+
+        if total is None:
+            total = _sum_line_items(line_items)
+
+        if amount is None:
+            amount = total or subtotal
+
+        result.update({
+            "amount": amount,
+            "line_items": line_items,
+            "subtotal": subtotal,
+            "tax": tax,
+            "total": total,
+            "currency": result.get("currency"),
+        })
+
+        if request.auto_create:
+            if not amount or not result.get("date"):
+                result["created"] = False
+                return AIReceiptProcessResponse(**result)
+
+            user_doc = await db.users.find_one({"_id": current_user["sub"]})
+            if not user_doc:
+                raise HTTPException(status_code=404, detail="User not found")
+
+            expense_doc = {
+                "_id": str(uuid.uuid4()),
+                "business_id": current_user["business_id"],
+                "user_id": current_user["sub"],
+                "user_name": user_doc["name"],
+                "amount": amount,
+                "category": result.get("category") or "Other",
+                "vendor": result.get("vendor"),
+                "date": result.get("date"),
+                "description": result.get("description"),
+                "image_base64": request.image_base64,
+                "raw_input_type": InputType.IMAGE,
+                "ai_confidence": result.get("confidence"),
+                "line_items": line_items,
+                "status": ExpenseStatus.PENDING if current_user["role"] != UserRole.OWNER else ExpenseStatus.APPROVED,
+                "created_at": datetime.utcnow(),
+                "updated_at": datetime.utcnow()
+            }
+
+            await db.expenses.insert_one(expense_doc)
+
+            await db.audit_logs.insert_one({
+                "_id": str(uuid.uuid4()),
+                "business_id": current_user["business_id"],
+                "user_id": current_user["sub"],
+                "action": "create_expense",
+                "entity_type": "expense",
+                "entity_id": expense_doc["_id"],
+                "changes": {
+                    "amount": amount,
+                    "category": expense_doc["category"],
+                    "vendor": expense_doc["vendor"],
+                    "date": expense_doc["date"],
+                    "description": expense_doc["description"],
+                    "ai_confidence": expense_doc["ai_confidence"],
+                    "line_items": expense_doc["line_items"],
+                    "source": "ai_process_receipt"
+                },
+                "timestamp": datetime.utcnow()
+            })
+
+            result["created"] = True
+            result["created_expense_id"] = expense_doc["_id"]
+        else:
+            result["created"] = None
+
         return AIReceiptProcessResponse(**result)
         
     except Exception as e:
@@ -401,12 +839,13 @@ async def process_receipt(
 async def categorize_expense(
     description: str,
     vendor: Optional[str] = None,
+    provider: Optional[str] = None,
     current_user: dict = Depends(get_current_user)
 ):
     """Categorize an expense using AI"""
     
     try:
-        ai_provider = get_ai_provider(AI_PROVIDER_TYPE)
+        ai_provider = get_provider_instance(provider)
         result = await ai_provider.categorize_expense(description, vendor)
         return result
         
@@ -428,6 +867,7 @@ async def ai_chat(
     try:
         message = request.get("message", "")
         context = request.get("context", {})
+        provider_override = request.get("provider")
         business_id = current_user["business_id"]
         
         # Get RAG system
@@ -458,23 +898,19 @@ Provide a concise, actionable response with specific recommendations based on th
 """
         
         # Use AI provider to get response
-        from emergentintegrations.llm.chat import LlmChat, UserMessage
-        
-        chat = LlmChat(
-            api_key=os.getenv("EMERGENT_LLM_KEY"),
-            session_id=f"rag_chat_{business_id}",
+        ai_provider = get_provider_instance(provider_override)
+        response_text = await ai_provider.generate_text(
+            prompt=context_text,
             system_message="You are an expert restaurant management consultant. Provide specific, data-driven insights and recommendations. Be concise but thorough."
-        ).with_model("openai", "gpt-5.2")
-        
-        response = await chat.send_message(UserMessage(text=context_text))
-        
+        )
+
         # Store this interaction in RAG
-        rag.store_recommendation(business_id, response, {
+        rag.store_recommendation(business_id, response_text, {
             "query": message,
             "expense_count": context.get('expense_count', 0)
         })
         
-        return {"response": response}
+        return {"response": response_text}
         
     except Exception as e:
         logger.error(f"Error in AI chat: {e}")
@@ -512,6 +948,15 @@ async def analyze_patterns(
             status_code=500,
             detail=f"Pattern analysis failed: {str(e)}"
         )
+
+
+@api_router.get("/ai/providers")
+async def list_ai_providers(current_user: dict = Depends(get_current_user)):
+    """List available AI providers for this environment"""
+    return {
+        "default": AI_PROVIDER_TYPE,
+        "providers": get_available_providers()
+    }
 
 
 # ===========================
@@ -571,11 +1016,20 @@ async def get_cashflow(
     # Calculate date range
     end_date = datetime.utcnow()
     start_date = end_date - timedelta(days=days)
+    start_date_str = start_date.strftime("%Y-%m-%d")
+    end_date_str = end_date.strftime("%Y-%m-%d")
     
     # Get expenses in date range
     expenses = await db.expenses.find({
         "business_id": business_id,
-        "status": ExpenseStatus.APPROVED
+        "status": ExpenseStatus.APPROVED,
+        "date": {"$gte": start_date_str, "$lte": end_date_str}
+    }).to_list(10000)
+
+    # Get income in date range
+    incomes = await db.incomes.find({
+        "business_id": business_id,
+        "date": {"$gte": start_date_str, "$lte": end_date_str}
     }).to_list(10000)
     
     # Group by date
@@ -585,6 +1039,12 @@ async def get_cashflow(
         if date_str not in daily_data:
             daily_data[date_str] = {"inflow": 0, "outflow": 0}
         daily_data[date_str]["outflow"] += exp["amount"]
+
+    for inc in incomes:
+        date_str = inc["date"]
+        if date_str not in daily_data:
+            daily_data[date_str] = {"inflow": 0, "outflow": 0}
+        daily_data[date_str]["inflow"] += inc["amount"]
     
     # Convert to list
     cashflow_list = [

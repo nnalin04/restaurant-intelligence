@@ -47,13 +47,13 @@ export default function ExpenseChart({ expenses }) {
   }, [expenses])
 
   return (
-    <div className="bg-white rounded-xl shadow-sm p-6 border border-gray-200">
-      <h2 className="text-xl font-bold text-gray-900 mb-6">Expense Analytics</h2>
+    <div className="glass-card p-6">
+      <h2 className="text-xl font-black text-text-primary mb-6">Expense Analytics</h2>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
         {/* Monthly Trend */}
         <div>
-          <h3 className="text-lg font-semibold text-gray-700 mb-4">Monthly Expenses (Last 6 Months)</h3>
+          <h3 className="text-lg font-semibold text-text-secondary mb-4">Monthly Expenses (Last 6 Months)</h3>
           <ResponsiveContainer width="100%" height={300}>
             <BarChart data={monthlyData}>
               <CartesianGrid strokeDasharray="3 3" />
@@ -61,16 +61,16 @@ export default function ExpenseChart({ expenses }) {
               <YAxis />
               <Tooltip
                 formatter={(value) => `₹${value.toFixed(2)}`}
-                contentStyle={{ backgroundColor: '#fff', border: '1px solid #e5e7eb' }}
+                contentStyle={{ backgroundColor: '#0b0f14', border: '1px solid #ffffff10', borderRadius: '12px' }}
               />
-              <Bar dataKey="amount" fill="#3b82f6" radius={[8, 8, 0, 0]} />
+              <Bar dataKey="amount" fill="#06b6d4" radius={[8, 8, 0, 0]} />
             </BarChart>
           </ResponsiveContainer>
         </div>
 
         {/* Category Breakdown */}
         <div>
-          <h3 className="text-lg font-semibold text-gray-700 mb-4">Expenses by Category</h3>
+          <h3 className="text-lg font-semibold text-text-secondary mb-4">Expenses by Category</h3>
           <ResponsiveContainer width="100%" height={300}>
             <PieChart>
               <Pie

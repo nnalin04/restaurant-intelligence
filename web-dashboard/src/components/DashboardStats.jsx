@@ -4,6 +4,12 @@ import { TrendingUp, TrendingDown, DollarSign, FileText, Clock } from 'lucide-re
 export default function DashboardStats({ data }) {
   if (!data) return null
 
+  const colorMap = {
+    blue: { bg: 'bg-accent-primary/20', text: 'text-accent-primary' },
+    green: { bg: 'bg-success/20', text: 'text-success' },
+    yellow: { bg: 'bg-warning/20', text: 'text-warning' },
+  }
+
   const stats = [
     {
       label: 'Total Expenses',
@@ -33,25 +39,26 @@ export default function DashboardStats({ data }) {
       {stats.map((stat, index) => {
         const Icon = stat.icon
         const TrendIcon = stat.trend === 'up' ? TrendingUp : stat.trend === 'down' ? TrendingDown : null
+        const colors = colorMap[stat.color] || colorMap.blue
 
         return (
-          <div key={index} className="bg-white rounded-xl shadow-sm p-6 border border-gray-200">
+          <div key={index} className="glass-card p-6">
             <div className="flex items-center justify-between">
               <div>
-                <p className="text-sm text-gray-600 mb-1">{stat.label}</p>
-                <p className="text-3xl font-bold text-gray-900">{stat.value}</p>
+                <p className="text-sm text-text-muted mb-1">{stat.label}</p>
+                <p className="text-3xl font-black text-text-primary">{stat.value}</p>
               </div>
-              <div className={`p-3 bg-${stat.color}-100 rounded-lg`}>
-                <Icon className={`text-${stat.color}-600`} size={24} />
+              <div className={`p-3 rounded-lg ${colors.bg}`}>
+                <Icon className={colors.text} size={24} />
               </div>
             </div>
             {TrendIcon && (
               <div className="flex items-center mt-4 text-sm">
                 <TrendIcon
                   size={16}
-                  className={stat.trend === 'up' ? 'text-green-600' : 'text-red-600'}
+                  className={stat.trend === 'up' ? 'text-success' : 'text-error'}
                 />
-                <span className={stat.trend === 'up' ? 'text-green-600' : 'text-red-600'}>
+                <span className={stat.trend === 'up' ? 'text-success' : 'text-error'}>
                   {stat.trend === 'up' ? 'Increasing' : 'Needs attention'}
                 </span>
               </div>

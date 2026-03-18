@@ -7,7 +7,7 @@ A comprehensive AI-powered restaurant management platform that helps restaurant 
 ### 🎯 Key Features
 
 - **Multi-Modal Expense Tracking**: Image (receipt scanning), text, and voice input
-- **AI-Powered OCR**: Automatic data extraction from receipts using OpenAI GPT-5.2
+- **AI-Powered OCR**: Automatic data extraction from receipts using OpenAI Responses API
 - **Smart Analytics**: Real-time dashboards with expense trends and category breakdowns
 - **RAG Intelligence**: AI agent that learns from historical data and provides personalized recommendations
 - **Role-Based Access**: Owner, Manager, and Staff with different permission levels
@@ -36,7 +36,7 @@ A comprehensive AI-powered restaurant management platform that helps restaurant 
 │              FastAPI (Python)                        │
 │   - JWT Authentication                               │
 │   - Role-Based Access Control                        │
-│   - AI Integration (OpenAI GPT-5.2)                  │
+│   - AI Integration (OpenAI Responses API)            │
 │   - RAG System (ChromaDB + Vectors)                  │
 └─────────────────────────────────────────────────────┘
                         ↓
@@ -59,7 +59,7 @@ A comprehensive AI-powered restaurant management platform that helps restaurant 
 - **Database**: MongoDB (Motor async driver)
 - **Vector DB**: ChromaDB with DuckDB backend
 - **AI/ML**:
-  - OpenAI GPT-5.2 (via Emergent Universal Key)
+  - OpenAI Responses API (official OpenAI SDK)
   - Sentence-Transformers (all-MiniLM-L6-v2, 80MB)
 - **Authentication**: JWT (python-jose)
 - **Password Hashing**: bcrypt
@@ -83,7 +83,7 @@ A comprehensive AI-powered restaurant management platform that helps restaurant 
 - **Routing**: React Router DOM
 
 ### AI & RAG System
-- **LLM**: OpenAI GPT-5.2
+- **LLM**: OpenAI Responses API
 - **Embeddings**: all-MiniLM-L6-v2 (SentenceTransformers)
 - **Vector Store**: ChromaDB
 - **Memory**: 150MB total footprint
@@ -162,26 +162,31 @@ A comprehensive AI-powered restaurant management platform that helps restaurant 
 - **Delete**: Remove expenses (Owner only)
 - **Status tracking**: Pending → Approved/Rejected
 
-### 3. AI-Powered Receipt Processing
+### 3. Income & Inventory
+- **Income tracking**: Record revenue by source and payment mode
+- **Inventory tracking**: Track quantities, units, and low‑stock thresholds
+- **Role-based access**: Owner/Manager manage operational data
+
+### 4. AI-Powered Receipt Processing
 - **OCR**: Extract text from receipt images
 - **Data Extraction**: Amount, vendor, date, category, description
 - **Confidence Scoring**: AI provides confidence levels
 - **Auto-Categorization**: Smart category assignment
 
-### 4. RAG Intelligence System
+### 5. RAG Intelligence System
 - **Learning**: Automatically learns from expense patterns
 - **Context Retrieval**: Pulls relevant historical insights
 - **Pattern Detection**: Identifies trends and anomalies
 - **Smart Recommendations**: Data-driven cost optimization advice
 - **Memory-Efficient**: 150MB total footprint
 
-### 5. Analytics & Dashboards
+### 6. Analytics & Dashboards
 - **Real-time metrics**: Total expenses, counts, pending items
 - **Charts**: Bar charts (monthly trends), Pie charts (category breakdown)
 - **Expense history**: Filterable table with search
 - **Cashflow tracking**: Monitor income vs expenses
 
-### 6. Multi-Platform Support
+### 7. Multi-Platform Support
 - **Mobile**: Native iOS & Android apps via Expo
 - **Web**: Responsive dashboard for desktop/tablet
 - **Shared API**: Single backend serves both platforms
@@ -194,11 +199,16 @@ A comprehensive AI-powered restaurant management platform that helps restaurant 
 ```env
 MONGO_URL=mongodb://localhost:27017
 DB_NAME=restaurant_intelligence
-EMERGENT_LLM_KEY=sk-emergent-XXXXXXXXXXXX
+OPENAI_API_KEY=sk-XXXXXXXXXXXX
+OPENAI_MODEL=gpt-4.1
+OPENAI_VISION_MODEL=gpt-4.1
+GEMINI_API_KEY=your-gemini-key
+GEMINI_MODEL=gemini-2.5-flash
+GEMINI_VISION_MODEL=gemini-2.5-flash
 JWT_SECRET_KEY=your-secret-key-change-in-production
 JWT_ALGORITHM=HS256
 ACCESS_TOKEN_EXPIRE_MINUTES=43200
-AI_PROVIDER_TYPE=openai  # or "mock" for testing
+AI_PROVIDER_TYPE=gemini  # or "openai" / "mock"
 ```
 
 ### Mobile App (.env)
@@ -464,26 +474,92 @@ DELETE /api/expenses/{expense_id}
 Headers: Authorization: Bearer <token>
 ```
 
+### Income Endpoints
+
+```bash
+# Create income (Owner/Manager)
+POST /api/income
+Headers: Authorization: Bearer <token>
+Body: {
+  "amount": 25000.00,
+  "source": "Dine-in",
+  "payment_mode": "UPI",
+  "date": "2026-02-01",
+  "description": "Weekend revenue"
+}
+
+# List income
+GET /api/income?limit=50
+Headers: Authorization: Bearer <token>
+
+# Update income (Owner/Manager)
+PUT /api/income/{income_id}
+Headers: Authorization: Bearer <token>
+Body: {
+  "amount": 26000.00
+}
+
+# Delete income (Owner only)
+DELETE /api/income/{income_id}
+Headers: Authorization: Bearer <token>
+```
+
+### Inventory Endpoints
+
+```bash
+# Create inventory item (Owner/Manager)
+POST /api/inventory
+Headers: Authorization: Bearer <token>
+Body: {
+  "item_name": "Tomatoes",
+  "unit": "kg",
+  "quantity": 25,
+  "min_threshold": 10,
+  "vendor": "Local Mandi"
+}
+
+# List inventory items
+GET /api/inventory
+Headers: Authorization: Bearer <token>
+
+# Update inventory item (Owner/Manager)
+PUT /api/inventory/{item_id}
+Headers: Authorization: Bearer <token>
+Body: {
+  "quantity": 18
+}
+
+# Delete inventory item (Owner only)
+DELETE /api/inventory/{item_id}
+Headers: Authorization: Bearer <token>
+```
+
 ### AI Endpoints
 
 ```bash
-# Process receipt with OCR
+# Process receipt with OCR (provider optional)
 POST /api/ai/process-receipt
 Headers: Authorization: Bearer <token>
 Body: {
-  "image_base64": "base64_image_string"
+  "image_base64": "base64_image_string",
+  "provider": "gemini"
 }
 
-# RAG-powered chat
+# RAG-powered chat (provider optional)
 POST /api/ai/chat
 Headers: Authorization: Bearer <token>
 Body: {
   "message": "How can I reduce food costs?",
+  "provider": "openai",
   "context": {
     "total_expenses": 50000,
     "expense_count": 120
   }
 }
+
+# List available AI providers
+GET /api/ai/providers
+Headers: Authorization: Bearer <token>
 
 # Analyze patterns (run weekly)
 POST /api/ai/analyze-patterns
@@ -569,7 +645,7 @@ MIT License - See LICENSE file for details
 
 ## 🎉 Acknowledgments
 
-- **OpenAI**: GPT-5.2 API
+- **OpenAI**: Responses API
 - **ChromaDB**: Vector database
 - **Sentence-Transformers**: Embedding models
 - **Expo**: Mobile framework

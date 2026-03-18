@@ -209,7 +209,7 @@ Relevant Context Retrieved
     ↓
 Enhanced Prompt with History
     ↓
-OpenAI GPT-5.2 (Emergent Key)
+OpenAI Responses API (OPENAI_API_KEY)
     ↓
 Smart Response
     ↓
